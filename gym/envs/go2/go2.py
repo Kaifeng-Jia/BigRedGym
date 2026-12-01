@@ -6,9 +6,13 @@ from gym.envs.base.legged_robot import LeggedRobot
 # )
 
 
-class Go2(LeggedRobot):
-    def __init__(self, cfg, device, headless, backend):
-        super().__init__(cfg, device, headless, backend)
+class TargetClipAndLatencyMixin:
+    """dof_pos_target clipping and action latency, switched on by config.
+
+    Mix in before the environment class, e.g. ``class Go2(Mixin, LeggedRobot)``.
+    control.clip_dof_pos_target: clip targets to dof_pos_target_bounds().
+    control.action_latency_steps_range: [min, max] control steps of delay.
+    """
 
     def dof_pos_target_bounds(self):
         """Per-env, per-joint [lower, upper] for dof_pos_target (rad offsets).
@@ -87,6 +91,11 @@ class Go2(LeggedRobot):
             return super()._compute_torques()
         finally:
             self.dof_pos_target = commanded
+
+
+class Go2(TargetClipAndLatencyMixin, LeggedRobot):
+    def __init__(self, cfg, device, headless, backend):
+        super().__init__(cfg, device, headless, backend)
 
     def _reward_lin_vel_z(self):
         """Penalize z axis base linear velocity with squared exp"""

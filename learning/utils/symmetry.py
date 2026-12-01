@@ -36,7 +36,19 @@ GO2_STATE_KINDS = {
     "dof_pos_target": "joint",
     "dof_pos_history": "joint",
     "torques": "joint",
+    # Trot phase: the mirror image of a trot is the same trot half a cycle
+    # later, so (sin(phi), cos(phi)) -> (sin(phi + pi), cos(phi + pi)).
+    "phase_obs": [-1.0, -1.0],
+    "phase_frequency": "invariant",
+    # go2gait: per-foot quantities (FL, FR, RL, RR) swap sides; the gait
+    # offsets of trot, pace, bound and pronk are their own mirror images.
+    "gait_clock": "foot",
+    "desired_contact": "foot",
+    "gait_offsets": "invariant",
+    "base_height_command": "invariant",
+    "footswing_height_command": "invariant",
 }
+GO2_FOOT_PERM = [1, 0, 3, 2]
 
 GO2_SIDE_PAIRS = [("FL_", "FR_"), ("RL_", "RR_")]
 GO2_SIGN_FLIP_KEYWORDS = ["hip_joint"]
@@ -117,6 +129,12 @@ def _state_mirror(kind, dim, joint_perm, joint_sign, name):
             perm += [block * n + p for p in joint_perm]
             sign += list(joint_sign)
         return perm, sign
+    if kind == "foot":
+        n = len(GO2_FOOT_PERM)
+        if dim % n != 0:
+            raise ValueError(f"{name}: dim {dim} is not a multiple of {n} feet")
+        perm = [b * n + p for b in range(dim // n) for p in GO2_FOOT_PERM]
+        return perm, [1.0] * dim
     if isinstance(kind, (list, tuple)):
         if len(kind) != dim:
             raise ValueError(f"{name}: {len(kind)} signs for dim {dim}")

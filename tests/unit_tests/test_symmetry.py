@@ -407,3 +407,230 @@ def test_latency_reset_clears_history_for_reset_envs_only():
     env._reset_idx(mask)
     assert torch.all(env._target_history[:, 0] == 0.0)
     assert torch.any(env._target_history[:, 1] != 0.0)
+
+
+# * go2trotsym: mirror with a half-cycle phase shift ---------------------------
+
+
+def _make_trot(num_envs=2):
+    from gym.envs.go2.go2trotsym import Go2TrotSym
+    from gym.envs.go2.go2trotsym_config import Go2TrotSymCfg, Go2TrotSymRunnerCfg
+    from gym.utils.task_registry import select_backend, task_registry
+
+    cfg = Go2TrotSymCfg()
+    cfg.seed = 3
+    cfg.env.num_envs = num_envs
+    cfg.push_robots.toggle = False
+    cfg.init_state.reset_mode = "reset_to_basic"
+    cfg.control.action_latency_steps_range = None
+    cfg.domain_randomization.startup.contact_friction_range = None
+    cfg.domain_randomization.startup.link_mass_scale_range = None
+    cfg.domain_randomization.episode.scale_ranges = {}
+    task_registry.convert_frequencies_to_params(cfg, Go2TrotSymRunnerCfg())
+    backend = select_backend(cfg, "cpu", "mujoco")
+    return Go2TrotSym(cfg, "cpu", True, backend), Go2TrotSymRunnerCfg
+
+
+TROT_REWARDS = [
+    "trot_support",
+    "swing_contact",
+    "tracking_lin_vel",
+    "tracking_ang_vel",
+    "orientation",
+    "ang_vel_xy",
+    "action_rate",
+]
+
+
+def _trot_mirror_errors(phase_shift):
+    """Run a state at phase 0.7 and its mirror at 0.7 + phase_shift for 30 steps.
+
+    Returns the worst |obs(mirror) - M obs| over the critic observation and
+    the worst |r(mirror) - r| for each reward in TROT_REWARDS.
+    """
+    env, runner_cfg = _make_trot()
+    joint = build_mirror(env, ["dof_pos"])
+    critic_states = list(runner_cfg.critic.obs)
+    obs_mirror = build_mirror(env, critic_states)
+
+    g = torch.Generator().manual_seed(1)
+    root = torch.zeros(1, 13)
+    root[0, :3] = torch.tensor([0.0, 0.02, 0.33])
+    q = torch.tensor([0.02, -0.03, 0.15, 1.0])
+    root[0, 3:7] = q / q.norm()
+    root[0, 7:10] = torch.tensor([0.5, 0.15, 0.0])
+    root[0, 10:13] = torch.tensor([0.2, -0.1, 0.4])
+    dof_pos = env.default_dof_pos[:1] + 0.1 * torch.randn(1, 12, generator=g)
+    dof_vel = 0.3 * torch.randn(1, 12, generator=g)
+    target = 0.5 * torch.randn(1, 12, generator=g)
+    cmd = torch.tensor([[0.8, 0.2, 0.5]])
+    cmd_mirror = build_mirror(env, ["commands"])
+
+    env.root_states[:] = torch.cat((root, _mirror_root_states(root)))
+    env.root_states[:, :3] += env.env_origins
+    env.dof_pos[:] = torch.cat((dof_pos, joint(dof_pos)))
+    env.dof_vel[:] = torch.cat((dof_vel, joint(dof_vel)))
+    env._backend.reset_state(torch.ones(2, dtype=torch.bool))
+    env.phase[:] = torch.tensor([[0.7], [0.7 + phase_shift]])
+    env.phase_frequency[:] = 2.0
+    env._update_phase_observation()
+    env._update_gait_reference()
+
+    worst_obs, worst_rew = 0.0, {}
+    for _ in range(30):
+        env.commands[:] = torch.cat((cmd, cmd_mirror(cmd)))
+        env.dof_pos_target[:] = torch.cat((target, joint(target)))
+        env.step()
+        obs = env.get_states(critic_states)
+        worst_obs = max(worst_obs, (obs[1] - obs_mirror(obs[0])).abs().max().item())
+        for name in TROT_REWARDS:
+            r = getattr(env, "_reward_" + name)()
+            worst_rew[name] = max(worst_rew.get(name, 0.0), (r[1] - r[0]).abs().item())
+    return worst_obs, worst_rew
+
+
+def test_go2trotsym_is_mirror_equivariant_with_half_cycle_shift():
+    """State + phase phi and mirrored state + phase phi+pi evolve as mirrors.
+
+    Every critic observation (including the phase pieces) and the gait and
+    tracking rewards must match. The residual (~2e-2, base roll rate) is the
+    same physical asymmetry as in test_go2_physics_is_mirror_equivariant,
+    accumulated over 20 ms control steps; it does not depend on the phase.
+    Without the half-cycle shift, the phase observation and the gait rewards
+    disagree.
+    """
+    import math
+
+    worst_obs, worst_rew = _trot_mirror_errors(math.pi)
+    assert worst_obs < 3e-2, worst_obs
+    for name, err in worst_rew.items():
+        assert err < 1e-2, (name, err)
+
+    worst_obs, worst_rew = _trot_mirror_errors(0.0)
+    assert worst_obs > 1.0
+    assert worst_rew["trot_support"] > 5e-2
+    assert worst_rew["swing_contact"] > 2e-2
+
+
+def test_go2trotsym_phase_mirror_is_half_cycle_shift():
+    import math
+
+    env, runner_cfg = _make_trot()
+    m = build_mirror(env, ["phase_obs", "phase_frequency"])
+    phi = torch.tensor([0.3])
+    x = torch.cat((torch.sin(phi), torch.cos(phi), torch.tensor([2.0])))
+    shifted = torch.cat(
+        (torch.sin(phi + math.pi), torch.cos(phi + math.pi), torch.tensor([2.0]))
+    )
+    torch.testing.assert_close(m(x), shifted)
+    for states in (runner_cfg.actor.obs, runner_cfg.critic.obs):
+        mm = build_mirror(env, states)
+        y = torch.randn(8, len(mm))
+        torch.testing.assert_close(mm(mm(y)), y)
+
+
+def test_foot_kind_swaps_left_and_right_feet():
+    """Per-foot states (FL, FR, RL, RR), e.g. go2gait's gait_clock
+    [sin x4, cos x4], swap sides within each block of four."""
+    from learning.utils.symmetry import _state_mirror
+
+    perm, sign = _state_mirror("foot", 8, [], [], "gait_clock")
+    x = torch.arange(8.0)
+    assert torch.equal(x[perm], torch.tensor([1.0, 0, 3, 2, 5, 4, 7, 6]))
+    assert sign == [1.0] * 8
+    with pytest.raises(ValueError):
+        _state_mirror("foot", 6, [], [], "bad")
+
+
+GAIT_REWARDS = [
+    "swing_force",
+    "stance_slip",
+    "footswing_height",
+    "raibert_heuristic",
+    "tracking_lin_vel",
+    "tracking_ang_vel",
+    "tracking_base_height",
+    "orientation",
+    "ang_vel_xy",
+    "action_rate",
+    "collision",
+]
+
+
+def _gait_mirror_errors(gait, shift_cycles):
+    """Run a go2gaitdeploy state and its mirror image (env 1, phase shifted by
+    shift_cycles) side by side; return the worst obs and reward errors."""
+    import math
+
+    from gym.envs.go2.go2gait import GAIT_OFFSETS
+    from gym.envs.go2.go2gaitdeploy import Go2GaitDeploy
+    from gym.envs.go2.go2gaitdeploy_config import (
+        Go2GaitDeployCfg,
+        Go2GaitDeployRunnerCfg,
+    )
+    from gym.utils.task_registry import select_backend, task_registry
+
+    cfg = Go2GaitDeployCfg()
+    cfg.seed = 3
+    cfg.env.num_envs = 2
+    cfg.push_robots.toggle = False
+    cfg.init_state.reset_mode = "reset_to_basic"
+    cfg.domain_randomization.startup.contact_friction_range = None
+    cfg.domain_randomization.startup.link_mass_scale_range = None
+    cfg.domain_randomization.episode.scale_ranges = {}
+    cfg.commands.resampling_time = 100
+    cfg.control.action_latency_steps_range = [1, 1]
+    runner_cfg = Go2GaitDeployRunnerCfg()
+    task_registry.convert_frequencies_to_params(cfg, runner_cfg)
+    env = Go2GaitDeploy(cfg, "cpu", True, select_backend(cfg, "cpu", "mujoco"))
+    try:
+        joint = build_mirror(env, ["dof_pos"])
+        critic_obs = list(runner_cfg.critic.obs)
+        M = build_mirror(env, critic_obs)
+        command_mirror = build_mirror(env, ["commands"])
+        g = torch.Generator().manual_seed(1)
+        root = torch.zeros(1, 13)
+        root[0, :3] = torch.tensor([0.0, 0.02, 0.30])
+        q = torch.tensor([0.02, -0.03, 0.15, 1.0])
+        root[0, 3:7] = q / q.norm()
+        root[0, 7:10] = torch.tensor([0.5, 0.15, 0.0])
+        root[0, 10:13] = torch.tensor([0.2, -0.1, 0.4])
+        dof_pos = env.default_dof_pos[:1] + 0.1 * torch.randn(1, 12, generator=g)
+        dof_vel = 0.3 * torch.randn(1, 12, generator=g)
+        target = 0.5 * torch.randn(1, 12, generator=g)
+        command = torch.tensor([[0.8, 0.2, 0.5]])
+        env.root_states[:] = torch.cat((root, _mirror_root_states(root)))
+        env.root_states[:, :3] += env.env_origins
+        env.dof_pos[:] = torch.cat((dof_pos, joint(dof_pos)))
+        env.dof_vel[:] = torch.cat((dof_vel, joint(dof_vel)))
+        env._backend.reset_state(torch.ones(2, dtype=torch.bool))
+        env.gait_offsets[:] = torch.tensor(GAIT_OFFSETS[gait])
+        env.phase_frequency[:] = 2.5
+        env.base_height_command[:] = 0.28
+        env.footswing_height_command[:] = 0.08
+        env.phase[:] = torch.tensor([[0.7], [0.7 + 2 * math.pi * shift_cycles]])
+        env._update_phase_observation()
+        obs_error, reward_error = 0.0, dict.fromkeys(GAIT_REWARDS, 0.0)
+        for _ in range(30):
+            env.commands[:] = torch.cat((command, command_mirror(command)))
+            env.dof_pos_target[:] = torch.cat((target, joint(target)))
+            env.step()
+            obs = env.get_states(critic_obs)
+            obs_error = max(obs_error, (obs[1] - M(obs[0])).abs().max().item())
+            for name in GAIT_REWARDS:
+                r = getattr(env, "_reward_" + name)()
+                reward_error[name] = max(reward_error[name], (r[1] - r[0]).abs().item())
+        return obs_error, reward_error
+    finally:
+        env._backend.close()
+
+
+@pytest.mark.parametrize("gait,shift", [("trot", 0.5), ("pace", 0.5), ("bound", 0.0)])
+def test_go2gaitdeploy_is_mirror_equivariant(gait, shift):
+    """Trot and pace mirror to themselves half a cycle later, bound to itself;
+    smoothing and latency act per joint, so they commute with the mirror."""
+    obs_error, reward_error = _gait_mirror_errors(gait, shift)
+    assert obs_error < 3e-2, obs_error
+    assert max(reward_error.values()) < 1e-2, reward_error
+    wrong_obs_error, _ = _gait_mirror_errors(gait, 0.5 - shift)
+    assert wrong_obs_error > 0.5, wrong_obs_error

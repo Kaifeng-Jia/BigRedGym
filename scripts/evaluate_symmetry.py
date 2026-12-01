@@ -1,8 +1,9 @@
 """Fixed-command evaluation for the Go2 left-right symmetry comparison.
 
-Runs a trained ``go2sym`` policy deterministically on a fixed set of commands
-(straight walking at several speeds, mirrored turn and lateral pairs, and
-standing), with domain randomization, pushes and observation noise off, and
+Runs a trained ``go2sym`` or ``go2trotsym`` policy deterministically on a
+fixed set of commands (straight walking at several speeds, mirrored turn and
+lateral pairs, and standing), with domain randomization, pushes and
+observation noise off, and
 reports, per command case:
 
 - survival and velocity-tracking RMSE (vx, vy, yaw rate);
@@ -12,6 +13,8 @@ reports, per command case:
   and the nearest gait template (trot, pace, bound, pronk);
 - behaviour symmetry: normalised error between the joint trajectory and its
   mirror image shifted by 0 or half a stride (the better shift is reported);
+- foot lift: per-foot 95th minus 5th percentile of foot height, averaged
+  over feet (how high the feet clear the ground);
 - torque saturation: fraction of joint-steps at >= 99% of the torque limit;
 - mechanical cost of transport  sum_t sum_j |tau_j qdot_j| / (m g distance);
 - PCA "synergy" of joint torques and of joint position targets: explained
@@ -190,6 +193,14 @@ def summarize_case(trace, dt, warmup_steps, command, joint_mirror, body_weight):
     out["mean_power_w"] = masked_mean(power)
     # * Fraction of joint-steps at the torque limit (sim-to-real readiness)
     out["torque_saturation"] = masked_mean(trace["saturated"])
+    lifts = []
+    for r in range(alive.shape[1]):
+        m = valid[:, r]
+        if alive[-1, r] and m.sum() >= 10:
+            z = trace["foot_z"][m, r].double()  # [t, feet]
+            lift = torch.quantile(z, 0.95, dim=0) - torch.quantile(z, 0.05, dim=0)
+            lifts.append(float(lift.mean()))
+    out["foot_lift_m"] = sum(lifts) / len(lifts) if lifts else None
 
     # * Gait, behaviour symmetry and PCA on surviving replicas
     contact = trace["load"] > CONTACT_THRESHOLD_N  # [t, r, 4]
@@ -265,6 +276,10 @@ def summarize(cases):
             [c.get("behaviour_symmetry_error") for c in straight]
         ),
         "straight_gaits": {n: cases[n].get("gait") for n in STRAIGHT},
+        "straight_foot_lift_m": {n: cases[n].get("foot_lift_m") for n in STRAIGHT},
+        "straight_stride_freq_hz": {
+            n: cases[n].get("stride_freq_hz") for n in STRAIGHT
+        },
         "straight_cot": {n: cases[n].get("cot") for n in STRAIGHT},
         "straight_pca_torque_k90": {
             n: cases[n].get("pca_torque_k90") for n in STRAIGHT
@@ -280,7 +295,7 @@ def summarize(cases):
 
 
 @torch.no_grad()
-def evaluate(env, runner, *, replicas, seconds, warmup):
+def evaluate(env, runner, *, replicas, seconds, warmup, gait_freq=None):
     names = list(COMMANDS)
     commands = torch.tensor(
         [COMMANDS[n] for n in names], device=env.device
@@ -293,9 +308,12 @@ def evaluate(env, runner, *, replicas, seconds, warmup):
     env.commands[:] = commands
     alive = torch.ones(env.num_envs, device=env.device, dtype=torch.bool)
     keys = ("alive", "velocity", "sym_err", "torque", "dof_vel", "dof_pos")
-    records = {k: [] for k in keys + ("target", "load", "saturated")}
+    records = {k: [] for k in keys + ("target", "load", "saturated", "foot_z")}
+    has_phase = hasattr(env, "phase_frequency")
     for _ in range(round(seconds / env.dt)):
         env.commands[:] = commands  # pin commands against resampling
+        if has_phase:
+            env.phase_frequency[:] = gait_freq  # pin the commanded gait frequency
         obs = runner.get_obs(runner.actor_cfg["obs"])
         mu = actor.act_inference(obs)
         mu_m = actor.act_inference(obs_mirror(obs))
@@ -317,6 +335,7 @@ def evaluate(env, runner, *, replicas, seconds, warmup):
             "dof_pos": env.dof_pos,
             "target": env.dof_pos_target,
             "load": env.contact_forces[:, env.feet_indices, 2],
+            "foot_z": env._rigid_body_pos[:, env.feet_indices, 2],
         }
         for key, value in values.items():
             records[key].append(value.detach().clone())
@@ -343,7 +362,15 @@ def evaluate(env, runner, *, replicas, seconds, warmup):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment_name", default="go2sym")
+    parser.add_argument("--task", default="go2sym", choices=("go2sym", "go2trotsym"))
+    parser.add_argument("--experiment_name", default=None, help="default: --task")
+    parser.add_argument(
+        "--gait_freq",
+        type=float,
+        default=2.0,
+        help="go2trotsym: pinned phase_frequency in Hz (2.0 is the value in "
+        "go2_deploy/custom_implementation/go2trot_base.py)",
+    )
     parser.add_argument("--load_run", required=True)
     parser.add_argument("--checkpoint", type=int, default=-1)
     parser.add_argument("--device", default="cpu")
@@ -360,11 +387,12 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    args.experiment_name = args.experiment_name or args.task
     if args.seconds - args.warmup < 3:
         parser.error("need at least 3 measured seconds")
     import gym.envs  # noqa: F401
 
-    env_cfg, train_cfg = copy.deepcopy(task_registry.get_cfgs("go2sym"))
+    env_cfg, train_cfg = copy.deepcopy(task_registry.get_cfgs(args.task))
     env_cfg.env.num_envs = len(COMMANDS) * args.replicas
     env_cfg.env.episode_length_s = args.seconds + 1
     env_cfg.commands.resampling_time = args.seconds + 1
@@ -388,7 +416,7 @@ def main():
             checkpoint=args.checkpoint,
         )
     )
-    env = task_registry.make_env("go2sym", env_cfg, args.device, True, "mujoco")
+    env = task_registry.make_env(args.task, env_cfg, args.device, True, "mujoco")
     try:
         runner = task_registry.make_alg_runner(env, train_cfg)
         runner.load(path, load_optimizer=False)
@@ -399,6 +427,7 @@ def main():
             replicas=args.replicas,
             seconds=args.seconds,
             warmup=args.warmup,
+            gait_freq=args.gait_freq,
         )
         foot_order = list(env.robot_layout.body_groups["feet"])
     finally:
@@ -406,7 +435,7 @@ def main():
     if [f.split("_")[0] for f in foot_order] != FOOT_ORDER:
         raise RuntimeError(f"Unexpected foot order {foot_order}")
     report = {
-        "protocol": "go2sym-eval-v2",
+        "protocol": "go2sym-eval-v3",
         "checkpoint": str(path.resolve()),
         "checkpoint_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "revision": subprocess.check_output(

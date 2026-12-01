@@ -1,4 +1,4 @@
-"""Sim-to-real readiness check for go2sym policies.
+"""Sim-to-real readiness check for go2sym and go2trotsym policies.
 
 Runs one checkpoint under a set of perturbation conditions that mimic the
 real Go2 deployment pipeline (``go2_deploy``) and reports, per condition,
@@ -10,10 +10,13 @@ noise, sampled per replica):
 - nominal:       training conditions
 - deploy_gains:  Kp, Kd from go2_deploy/deploy_config.py (30, 2.0 vs 20, 0.5)
 - ema:           the deployment action smoothing a <- alpha a_new + (1-alpha) a
-                 with alpha = DeployConfig.ema_smoothing_factor (0.1)
+                 with the DeployConfig time constant (0.095 s), i.e.
+                 alpha = 1 - exp(-ctrl_dt / 0.095): 0.10 at 100 Hz (go2sym),
+                 0.19 at 50 Hz (go2trotsym)
 - latency_1/2:   the PD law acts on the target from 1 / 2 control steps
-                 (10 / 20 ms) earlier, while the policy observes the target it
-                 commanded, as on the robot (Go2 action_latency_steps_range);
+                 earlier (10 / 20 ms for go2sym, 20 / 40 ms for go2trotsym),
+                 while the policy observes the target it commanded, as on
+                 the robot (Go2 action_latency_steps_range);
                  every other condition uses no delay
 - noise_x2:      observation noise doubled
 - push:          random base-velocity pushes (0.5 m/s, every 2 s)
@@ -31,6 +34,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 
@@ -53,17 +57,22 @@ PAIRS = [("turn_L", "turn_R"), ("strafe_L", "strafe_R")]
 MOVING = [n for n in COMMANDS if n != "stand"]
 
 # Deployment values (go2_deploy/deploy_config.py at the time of writing).
-DEPLOY_KP, DEPLOY_KD, DEPLOY_EMA = 30.0, 2.0, 0.1
+DEPLOY_KP, DEPLOY_KD, DEPLOY_EMA_TAU = 30.0, 2.0, 0.095  # EMA time constant (s)
 
 CONDITIONS = {
     "nominal": {},
     "deploy_gains": {"kp": DEPLOY_KP, "kd": DEPLOY_KD},
-    "ema": {"ema": DEPLOY_EMA},
+    "ema": {"ema_tau": DEPLOY_EMA_TAU},
     "latency_1": {"latency": 1},
     "latency_2": {"latency": 2},
     "noise_x2": {"noise": 2.0},
     "push": {"push": True},
-    "deploy_full": {"kp": DEPLOY_KP, "kd": DEPLOY_KD, "ema": DEPLOY_EMA, "latency": 1},
+    "deploy_full": {
+        "kp": DEPLOY_KP,
+        "kd": DEPLOY_KD,
+        "ema_tau": DEPLOY_EMA_TAU,
+        "latency": 1,
+    },
     "deploy_matched": {"latency": 1, "push": True},
 }
 
@@ -88,7 +97,7 @@ def _scaled_noise(noise_cfg, factor):
 def run_condition(name, cond, args, path):
     import gym.envs  # noqa: F401
 
-    env_cfg, train_cfg = copy.deepcopy(task_registry.get_cfgs("go2sym"))
+    env_cfg, train_cfg = copy.deepcopy(task_registry.get_cfgs(args.task))
     env_cfg.env.num_envs = len(COMMANDS) * args.replicas
     env_cfg.env.episode_length_s = args.seconds + 1
     env_cfg.commands.resampling_time = args.seconds + 1
@@ -108,7 +117,7 @@ def run_condition(name, cond, args, path):
     train_cfg.log_dir = None
     task_registry.convert_frequencies_to_params(env_cfg, train_cfg)
     set_seed(args.seed)
-    env = task_registry.make_env("go2sym", env_cfg, args.device, True, "mujoco")
+    env = task_registry.make_env(args.task, env_cfg, args.device, True, "mujoco")
     try:
         runner = task_registry.make_alg_runner(env, train_cfg)
         runner.load(path, load_optimizer=False)
@@ -120,13 +129,17 @@ def run_condition(name, cond, args, path):
         commands = torch.tensor(
             [COMMANDS[n] for n in COMMANDS], device=env.device
         ).repeat_interleave(args.replicas, dim=0)
-        alpha = cond.get("ema")
+        tau = cond.get("ema_tau")
+        alpha = None if tau is None else -math.expm1(-env_cfg.control.ctrl_dt / tau)
         vel_limit = env.dof_vel_limits.index_select(0, env.actuated_dof_indices)
+        has_phase = hasattr(env, "phase_frequency")
 
         alive = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
         rec = {k: [] for k in ("alive", "vel", "sat", "qdot_ratio")}
         for _ in range(round(args.seconds / env.dt)):
             env.commands[:] = commands
+            if has_phase:
+                env.phase_frequency[:] = args.gait_freq
             obs = runner.get_noisy_obs(obs_names, noise)
             applied = actor.act_inference(obs)
             if alpha is not None:
@@ -208,7 +221,13 @@ def run_condition(name, cond, args, path):
         and summary["qdot_ratio_p99"] <= THRESHOLDS["max_qdot_ratio_p99"],
     }
     return {
-        "condition": cond,
+        "condition": cond
+        | {
+            "latency_ms": k * env_cfg.control.ctrl_dt * 1000,
+            "ema_alpha": None
+            if tau is None
+            else -math.expm1(-env_cfg.control.ctrl_dt / tau),
+        },
         "summary": summary,
         "checks": checks,
         "pass": all(checks.values()),
@@ -218,7 +237,14 @@ def run_condition(name, cond, args, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment_name", default="go2sym")
+    parser.add_argument("--task", default="go2sym", choices=("go2sym", "go2trotsym"))
+    parser.add_argument("--experiment_name", default=None, help="default: --task")
+    parser.add_argument(
+        "--gait_freq",
+        type=float,
+        default=2.0,
+        help="go2trotsym: pinned phase_frequency in Hz (deploy value)",
+    )
     parser.add_argument("--load_run", required=True)
     parser.add_argument("--checkpoint", type=int, default=-1)
     parser.add_argument("--device", default="cpu")
@@ -231,6 +257,7 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    args.experiment_name = args.experiment_name or args.task
     path = Path(
         get_load_path(
             name=args.experiment_name,
@@ -248,7 +275,7 @@ def main():
             f"sat={s['torque_saturation']} qdot99={s['qdot_ratio_p99']}"
         )
     report = {
-        "protocol": "go2sym-sim2real-v2",
+        "protocol": "go2sym-sim2real-v3",
         "checkpoint": str(path.resolve()),
         "checkpoint_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "revision": subprocess.check_output(
