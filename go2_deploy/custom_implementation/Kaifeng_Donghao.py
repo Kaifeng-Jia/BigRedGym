@@ -46,8 +46,11 @@ def gait_clock(foot_phase):
 class KaifengDonghao(CustomConfig):
     task_name = "go2gaitdeploy_emamix"
 
-    # Behaviour commands held fixed on the robot; the joystick sets velocity.
+    # Behaviour commands; the joystick sets velocity. On the Unitree remote,
+    # R1 steps to the next gait in gait_cycle and L1 goes back to trot (both
+    # buttons are free in go2_deploy's RCHandler).
     gait = "trot"
+    gait_cycle = ["trot", "pronk", "pace", "bound"]
     gait_frequency = 2.0  # [Hz]
     base_height_command = 0.28  # [m]
     footswing_height_command = 0.08  # [m]
@@ -102,6 +105,9 @@ class KaifengDonghao(CustomConfig):
             "phase_frequency": self.gait_frequency,
             "last_phase_time": None,
             "gait_offsets": torch.tensor(GAIT_OFFSETS[self.gait]),
+            "gait_index": self.gait_cycle.index(self.gait),
+            "r1_down": False,
+            "l1_down": False,
             "base_height_command": self.base_height_command,
             "footswing_height_command": self.footswing_height_command,
         }
@@ -109,6 +115,7 @@ class KaifengDonghao(CustomConfig):
     # The phase advances by 2 pi f dt as in training, using the measured time
     # step so a late control tick does not slow the gait clock.
     def update_custom_buffers(self, main_controller, t):
+        self._switch_gait_on_button(main_controller)
         if main_controller.last_phase_time is not None:
             dt = t - main_controller.last_phase_time
             main_controller.phase = (
@@ -116,6 +123,26 @@ class KaifengDonghao(CustomConfig):
                 + 2 * math.pi * main_controller.phase_frequency * dt
             ) % (2 * math.pi)
         main_controller.last_phase_time = t
+
+    # R1 (pressed, not held): next gait. L1: back to trot. The gait offsets
+    # change at once and the phase runs on, as when training resampled the
+    # gait mid-episode.
+    def _switch_gait_on_button(self, main_controller):
+        rc = getattr(main_controller, "remote_controller", None)
+        if rc is None:
+            return
+        r1, l1 = bool(rc.R1[0]), bool(rc.L1[0])
+        index = main_controller.gait_index
+        if r1 and not main_controller.r1_down:
+            index = (index + 1) % len(self.gait_cycle)
+        if l1 and not main_controller.l1_down:
+            index = self.gait_cycle.index("trot")
+        main_controller.r1_down, main_controller.l1_down = r1, l1
+        if index != main_controller.gait_index:
+            main_controller.gait_index = index
+            gait = self.gait_cycle[index]
+            main_controller.gait_offsets = torch.tensor(GAIT_OFFSETS[gait])
+            print(f"gait: {gait}")
 
     # Return a dict mapping observation names to the functions that build them
     def get_custom_obs_pieces(self):

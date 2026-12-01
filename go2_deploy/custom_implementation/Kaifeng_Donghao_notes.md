@@ -15,7 +15,9 @@ uv run --frozen python scripts/deploy_go2_remote.py --bundle logs/policies/kaife
 ## Settings
 
 - Deploy defaults (Kp 30, Kd 2, 100 Hz). Action smoothing on or off both work; on is recommended.
-- Joystick: vx, vy, yaw. Fixed: trot, 2 Hz, body height 0.28 m, foot lift 0.08 m.
+- Joystick: vx, vy, yaw. Fixed: 2 Hz, body height 0.28 m, foot lift 0.08 m.
+- Gait: starts in trot. R1: next gait (trot, pronk, pace, bound). L1: back to trot.
+  The other gaits are weaker than trot in simulation; please try them with the smoothing on.
 - Start at 0.5 m/s or below.
 
 ## Customizations
@@ -26,4 +28,6 @@ uv run --frozen python scripts/deploy_go2_remote.py --bundle logs/policies/kaife
 
 ## Simulation
 
-All 24 runs survived at 0.5 and 1.0 m/s, with smoothing on and off. With smoothing off, joint torque briefly reaches its limit.
+- Trot: all 24 runs survived at 0.5 and 1.0 m/s, with smoothing on and off.
+- Switching trot, pronk, pace, bound, trot every 3 s at 0.5 m/s: all 24 runs survived, with smoothing on and off.
+- Joint torque briefly reaches its limit with smoothing off, and when switching gaits.

@@ -283,3 +283,39 @@ def test_smoothing_is_on_in_about_half_of_the_episodes():
         assert 0.35 < env.ema_on.float().mean().item() < 0.65
     finally:
         env._backend.close()
+
+
+def test_r1_steps_through_the_gaits_and_l1_goes_back_to_trot():
+    """Remote buttons: a press (not a hold) switches the gait offsets."""
+    rc = SimpleNamespace(R1=[0, 0], L1=[0, 0])
+    controller = SimpleNamespace(remote_controller=rc)
+    for key, value in ours.get_custom_buffers_dict().items():
+        setattr(controller, key, value)
+
+    def tick(r1=0, l1=0):
+        rc.R1[0], rc.L1[0] = r1, l1
+        ours.update_custom_buffers(controller, 0.0)
+        return controller.gait_offsets.tolist()
+
+    assert tick() == GAIT_OFFSETS["trot"]
+    assert tick(r1=1) == GAIT_OFFSETS["pronk"]
+    assert tick(r1=1) == GAIT_OFFSETS["pronk"]  # held: no change
+    tick()
+    assert tick(r1=1) == GAIT_OFFSETS["pace"]
+    tick()
+    assert tick(r1=1) == GAIT_OFFSETS["bound"]
+    tick()
+    assert tick(r1=1) == GAIT_OFFSETS["trot"]  # wraps around
+    tick()
+    tick(r1=1)
+    assert tick(l1=1) == GAIT_OFFSETS["trot"]
+    obs = ours.get_custom_obs_pieces()["gait_offsets"](controller, None)
+    assert obs.tolist() == GAIT_OFFSETS["trot"]
+
+
+def test_without_a_remote_the_gait_stays_put():
+    controller = SimpleNamespace()
+    for key, value in ours.get_custom_buffers_dict().items():
+        setattr(controller, key, value)
+    ours.update_custom_buffers(controller, 0.0)
+    assert controller.gait_offsets.tolist() == GAIT_OFFSETS[ours.gait]
